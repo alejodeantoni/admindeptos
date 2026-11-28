@@ -117,10 +117,17 @@ table.data th:first-child,table.data td:first-child{text-align:left}
 <div id="toast"></div>
 <script>
 'use strict';
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.2.1';
 /* Opcional: pegá acá tu firebaseConfig para que la app venga conectada sin configurar nada.
    Ej: const EMBEDDED_CONFIG = { apiKey: "...", authDomain: "...", projectId: "...", appId: "..." }; */
-const const EMBEDDED_CONFIG = { "apiKey": "AIzaSyBYymYgfNZ721Yu-BRPHmVtcsjj88dymbA", "authDomain": "admindeptos-3e6c9.firebaseapp.com", "projectId": "admindeptos-3e6c9", "storageBucket": "admindeptos-3e6c9.firebasestorage.app", "messagingSenderId": "233131786226", "appId": "1:233131786226:web:e65b0f02bd8674eb3a756b" };
+const EMBEDDED_CONFIG = {
+  apiKey: "AIzaSyBYymYgfNZ721Yu-BRPHmVtcsjj88dymbA",
+  authDomain: "admindeptos-3e6c9.firebaseapp.com",
+  projectId: "admindeptos-3e6c9",
+  storageBucket: "admindeptos-3e6c9.firebasestorage.app",
+  messagingSenderId: "233131786226",
+  appId: "1:233131786226:web:e65b0f02bd8674eb3a756b"
+};
 const FB_VER = '10.12.2';
 const LS_SETTINGS = 'deptos_settings_v1', LS_DATA = 'deptos_data_v1', LS_RATES = 'deptos_rates_v1';
 const COLS = ['departamentos', 'reservas', 'costos'];
