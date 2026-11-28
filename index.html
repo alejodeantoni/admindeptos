@@ -117,7 +117,10 @@ table.data th:first-child,table.data td:first-child{text-align:left}
 <div id="toast"></div>
 <script>
 'use strict';
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
+/* Opcional: pegá acá tu firebaseConfig para que la app venga conectada sin configurar nada.
+   Ej: const EMBEDDED_CONFIG = { apiKey: "...", authDomain: "...", projectId: "...", appId: "..." }; */
+const EMBEDDED_CONFIG = null;
 const FB_VER = '10.12.2';
 const LS_SETTINGS = 'deptos_settings_v1', LS_DATA = 'deptos_data_v1', LS_RATES = 'deptos_rates_v1';
 const COLS = ['departamentos', 'reservas', 'costos'];
@@ -183,12 +186,37 @@ function fmtTs(t) { const d = tsToDate(t); return d ? d.toLocaleString('es-AR', 
 
 /* ================= configuración y estado ================= */
 const settings = Object.assign({ rateSource: 'blue', manualRate: '', primary: 'USD', firebaseConfig: null }, safeJSON(localStorage.getItem(LS_SETTINGS)) || {});
+/* link de acceso compartido: ...#cfg=<base64> configura el dispositivo solo */
+(function importCfgFromLink() {
+  const m = location.hash.match(/^#cfg=([A-Za-z0-9_\-]+)/);
+  if (!m) return;
+  try {
+    const cfg = JSON.parse(decodeURIComponent(escape(atob(m[1].replace(/-/g, '+').replace(/_/g, '/')))));
+    if (cfg && cfg.apiKey && cfg.projectId) { settings.firebaseConfig = cfg; localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); }
+  } catch (e) { }
+  history.replaceState(null, '', location.pathname + location.search);
+})();
+if (!settings.firebaseConfig && EMBEDDED_CONFIG) settings.firebaseConfig = EMBEDDED_CONFIG;
+function accessLink() {
+  const b = btoa(unescape(encodeURIComponent(JSON.stringify(settings.firebaseConfig)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return location.href.split('#')[0] + '#cfg=' + b;
+}
 function saveSettings() { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); }
 const state = {
   deptos: [], reservas: [], costos: [], rates: {}, ratesAt: 0, ratesError: null,
   mes: currentMonth(), resMode: 'mes', calDepto: 'all', sel: null, costFilter: 'all',
-  user: null, authReady: false, online: navigator.onLine
+  user: null, authReady: false, online: navigator.onLine,
+  usuarios: [], access: null // null | 'ok' | 'denied' | 'unverified'
 };
+const ROLES = { dueno: 'Dueño', socio: 'Socio', administrador: 'Administrador' };
+const myEmail = () => ((state.user && state.user.email) || '').toLowerCase();
+function myRole() {
+  if (!store || store.kind === 'local') return 'dueno';
+  const u = state.usuarios.find(x => x.id === myEmail());
+  return u ? u.rol : 'dueno'; // sin lista de usuarios (reglas viejas por email) = acceso completo
+}
+const isAdminRole = () => myRole() === 'administrador';
+const canManageUsers = () => store && store.kind === 'cloud' && ['dueno', 'socio'].includes(myRole());
 let store;
 
 /* ================= cotizaciones ================= */
@@ -252,13 +280,15 @@ function monthStats(mes, deptoId) {
   const d0 = monthStart(mes), d1 = monthEndExcl(mes), dim = daysInMonth(mes);
   const deptos = deptoId ? state.deptos.filter(d => d.id === deptoId) : state.deptos;
   const ids = new Set(deptos.map(d => d.id));
-  let ingresos = ZERO(), noc = 0, nRes = 0; const canal = {};
+  let ingresos = ZERO(), noc = 0, nRes = 0; const canal = {}, ingD = {}, entD = {};
   for (const r of state.reservas) {
     if (!ids.has(r.deptoId)) continue;
+    if (r.desde >= d0 && r.desde < d1) entD[r.deptoId] = (entD[r.deptoId] || 0) + 1;
     const n = nochesEnRango(r, d0, d1); if (!n) continue;
     const tot = noches(r);
     const part = tot ? mul2(totalRes2(r), n / tot) : ZERO();
     ingresos = add2(ingresos, part); noc += n; nRes++;
+    ingD[r.deptoId] = add2(ingD[r.deptoId] || ZERO(), part);
     const k = r.canal || 'Directo'; canal[k] = add2(canal[k] || ZERO(), part);
   }
   let fijo = ZERO(), ext = ZERO();
@@ -269,10 +299,24 @@ function monthStats(mes, deptoId) {
     const v = conv(c.monto, c.moneda, recRate(c));
     if (c.tipo === 'fijo') fijo = add2(fijo, v); else ext = add2(ext, v);
   }
-  const costos = add2(fijo, ext);
+  let hon = ZERO(); const honD = {};
+  for (const d of deptos) { const x = honorariosDepto(d, mes, ingD[d.id] || ZERO(), entD[d.id] || 0); if (x) { honD[d.id] = x; hon = add2(hon, x.total); } }
+  const costos = add2(add2(fijo, ext), hon);
   const disp = dim * deptos.length;
-  return { ingresos, fijo, ext, costos, neto: { usd: ingresos.usd - costos.usd, ars: ingresos.ars - costos.ars },
+  return { ingresos, fijo, ext, hon, honD, costos, neto: { usd: ingresos.usd - costos.usd, ars: ingresos.ars - costos.ars },
     noches: noc, disp, ocup: disp ? noc / disp : 0, adr: noc ? mul2(ingresos, 1 / noc) : ZERO(), nRes, canal };
+}
+/* Honorarios del administrador, configurados en cada departamento:
+   % sobre los ingresos de reservas del mes + monto fijo mensual + monto por cada entrada (check-in) del mes */
+const hasHonor = d => !!(Number(d.honorPct) || Number(d.honorFijo) || Number(d.honorEntrada));
+function honorariosDepto(d, mes, ing, nEnt) {
+  if (!hasHonor(d)) return null;
+  if (d.honorDesde && d.honorDesde.slice(0, 7) > mes) return null;
+  const rate = deptoRate(d), cur = d.honorMoneda || 'ARS';
+  const pctV = mul2(ing, (Number(d.honorPct) || 0) / 100);
+  const fijoV = conv(Number(d.honorFijo) || 0, cur, rate);
+  const entV = conv((Number(d.honorEntrada) || 0) * nEnt, cur, rate);
+  return { total: add2(add2(pctV, fijoV), entV), pctV, fijoV, entV, nEnt, ing };
 }
 function resOnDay(deptoId, day) { return state.reservas.filter(r => r.deptoId === deptoId && r.desde <= day && r.hasta > day); }
 function overlaps(deptoId, desde, hasta, exceptId) { return state.reservas.filter(r => r.deptoId === deptoId && r.id !== exceptId && r.desde < hasta && r.hasta > desde); }
@@ -316,22 +360,34 @@ class FirebaseStore {
     this.auth = firebase.auth(); this.FV = firebase.firestore.FieldValue;
     this.auth.onAuthStateChanged(u => {
       state.user = u; state.authReady = true;
-      if (u && this.cb) this.start(); else this.stop();
-      if (!u) for (const c of COLS) state[c === 'departamentos' ? 'deptos' : c] = [];
+      state.access = u ? (u.emailVerified ? null : 'unverified') : null;
+      // cuentas creadas antes de la v2.1 no confirmaron el email: se envía el mail automáticamente una vez
+      if (u && !u.emailVerified && !sessionStorage.getItem('verif_' + u.uid)) { sessionStorage.setItem('verif_' + u.uid, '1'); u.sendEmailVerification().catch(() => { }); }
+      if (u && u.emailVerified && this.cb) this.start(); else this.stop();
+      if (!u) { for (const c of COLS) state[c === 'departamentos' ? 'deptos' : c] = []; state.usuarios = []; }
       render();
     });
   }
   email() { return (this.auth && this.auth.currentUser && this.auth.currentUser.email) || 'desconocido'; }
-  subscribe(cb) { this.cb = cb; if (state.user) this.start(); }
+  subscribe(cb) { this.cb = cb; if (state.user && state.user.emailVerified) this.start(); }
   start() {
     this.stop();
     const data = {}; for (const c of COLS) data[c] = [];
+    const onErr = err => {
+      if (err.code === 'permission-denied') { state.access = 'denied'; this.stop(); render(); }
+      else toast('Error de sincronización: ' + err.message, 'err');
+    };
     const us = COLS.map(col => this.db.collection(col).onSnapshot({ includeMetadataChanges: true }, snap => {
       data[col] = snap.docs.map(d => ({ ...d.data({ serverTimestamps: 'estimate' }), id: d.id, _pending: d.metadata.hasPendingWrites }));
+      if (!snap.metadata.fromCache) state.access = 'ok';
       this.cb({ ...data });
-    }, err => toast('Error de sincronización: ' + err.message, 'err')));
+    }, onErr));
+    // la lista de usuarios puede no ser legible con reglas viejas: se ignora el error
+    us.push(this.db.collection('usuarios').onSnapshot(snap => { state.usuarios = snap.docs.map(d => ({ ...d.data(), id: d.id })); render(); }, () => { state.usuarios = []; }));
     this.unsub = () => us.forEach(u => u());
   }
+  async setUsuario(email, data) { await this.db.collection('usuarios').doc(email.toLowerCase()).set({ ...data, email: email.toLowerCase(), ...this.meta() }, { merge: true }); }
+  async delUsuario(email) { await this.db.collection('usuarios').doc(email.toLowerCase()).delete(); }
   stop() { if (this.unsub) { this.unsub(); this.unsub = null; } }
   meta() { return { updatedAt: this.FV.serverTimestamp(), updatedBy: this.email() }; }
   async add(col, data) {
@@ -497,19 +553,30 @@ function deptoFields() {
     { name: 'tarifaBase', label: 'Tarifa por noche', type: 'number', half: true },
     { name: 'tcFuente', label: 'Cotización para convertir', type: 'select', options: RATE_OPTS() },
     { name: 'tcManual', label: 'Tipo de cambio manual ($ por USD)', type: 'number', show: v => v.tcFuente === 'manual' },
-    { name: 'notas', label: 'Notas (wifi, llaves, encargado…)', type: 'textarea' }
+    { name: 'notas', label: 'Notas (wifi, llaves, encargado…)', type: 'textarea' },
+    { name: 'honorPct', label: '💼 Honorarios admin: % de ingresos', type: 'number', half: true, adminLock: true, hint: 'Sobre lo que pagan los huéspedes en el mes' },
+    { name: 'honorMoneda', label: 'Moneda montos fijos', type: 'select', options: [['ARS', 'Pesos'], ['USD', 'USD']], half: true, adminLock: true },
+    { name: 'honorFijo', label: 'Fijo por mes', type: 'number', half: true, adminLock: true },
+    { name: 'honorEntrada', label: 'Por cada entrada (check-in)', type: 'number', half: true, adminLock: true, hint: 'Limpieza, entrega de llaves…' },
+    { name: 'honorDesde', label: 'Honorarios desde', type: 'date', adminLock: true, show: v => !!(Number(v.honorPct) || Number(v.honorFijo) || Number(v.honorEntrada)), hint: v => {
+      const parts = [];
+      if (Number(v.honorPct)) parts.push(v.honorPct + '% de los ingresos');
+      if (Number(v.honorFijo)) parts.push(money(v.honorFijo, v.honorMoneda) + ' fijo por mes');
+      if (Number(v.honorEntrada)) parts.push(money(v.honorEntrada, v.honorMoneda) + ' por entrada');
+      return parts.length ? 'Total mensual = ' + parts.join(' + ') : '';
+    } }
   ];
 }
 function editDepto(d) {
-  const fields = deptoFields();
+  const fields = deptoFields().filter(f => !(f.adminLock && isAdminRole()));
   openForm({
     title: d ? 'Editar departamento' : 'Nuevo departamento', fields, meta: metaOf(d), isNew: !d,
-    initial: d || { color: DEPTO_COLORS[state.deptos.length % DEPTO_COLORS.length], monedaBase: 'USD', tcFuente: 'global' },
+    initial: d || { color: DEPTO_COLORS[state.deptos.length % DEPTO_COLORS.length], monedaBase: 'USD', tcFuente: 'global', honorMoneda: 'ARS', honorDesde: today() },
     onSave: async v => {
       if (!d) { const id = await store.add('departamentos', v); toast('Departamento creado', 'ok'); location.hash = '#/depto/' + id; return true; }
       return saveRecord('departamentos', d, v, labelsOf(fields));
     },
-    onDelete: d ? async () => { if (!(await confirmDel(`"${d.nombre}" con todas sus reservas y costos`))) return false; await store.remove('departamentos', d.id); location.hash = '#/deptos'; toast('Eliminado'); return true; } : null
+    onDelete: d && !isAdminRole() ? async () => { if (!(await confirmDel(`"${d.nombre}" con todas sus reservas y costos`))) return false; await store.remove('departamentos', d.id); location.hash = '#/deptos'; toast('Eliminado'); return true; } : null
   });
 }
 
@@ -652,38 +719,23 @@ function emptyDeptos() {
 /* ================= RESUMEN ================= */
 function renderResumen() {
   const w = h('div');
-  w.append(h('div', { class: 'seg' }, [['mes', 'Mes'], ['anio', 'Año']].map(([k, t]) => h('button', { class: state.resMode === k ? 'on' : '', onclick: () => { state.resMode = k; render(); } }, t))));
+  if (!isAdminRole()) w.append(h('div', { class: 'seg' }, [['mes', 'Mes'], ['anio', 'Año']].map(([k, t]) => h('button', { class: state.resMode === k ? 'on' : '', onclick: () => { state.resMode = k; render(); } }, t))));
   if (!state.deptos.length) { w.append(emptyDeptos()); return w; }
   w.append(ratesStrip());
+  if (isAdminRole()) return renderResumenAdmin(w);
   if (state.resMode === 'anio') return renderAnio(w);
   const s = monthStats(state.mes, null);
   w.append(h('div', { class: 'grid3' },
     h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Ingresos'), dual(s.ingresos)),
-    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Costos'), dual(s.costos), h('div', { class: 'meta' }, `Fijos ${pmoney(s.fijo)} · Extra ${pmoney(s.ext)}`)),
+    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Costos'), dual(s.costos), h('div', { class: 'meta' }, `Fijos ${pmoney(s.fijo)} · Extra ${pmoney(s.ext)}` + (s.hon.usd ? ` · Honorarios ${pmoney(s.hon)}` : ''))),
     h('div', { class: 'card wide' }, h('div', { class: 'lbl' }, 'Ganancia neta'), dual(s.neto, signCls(s.neto)),
       s.ingresos.usd > 0 ? h('div', { class: 'meta' }, 'Margen ' + pct(s.neto.usd / s.ingresos.usd)) : null)));
   w.append(h('div', { class: 'grid3' },
     h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Ocupación'), h('div', { class: 'big' }, pct(s.ocup)), h('div', { class: 'bar' }, h('i', { style: { width: pct(s.ocup) } })), h('div', { class: 'meta' }, `${s.noches} de ${s.disp} noches`)),
     h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Promedio por noche'), dual(s.adr)),
     h('div', { class: 'card wide' }, h('div', { class: 'lbl' }, 'Reservas'), h('div', { class: 'big' }, s.nRes), h('div', { class: 'meta' }, 'con noches en este mes'))));
-  // próximos movimientos
-  const t0 = today(), t7 = addDays(t0, 7);
-  const movs = [];
-  for (const r of state.reservas) {
-    if (r.desde >= t0 && r.desde <= t7) movs.push({ d: r.desde, tipo: 'Entrada', r });
-    if (r.hasta >= t0 && r.hasta <= t7) movs.push({ d: r.hasta, tipo: 'Salida', r });
-  }
-  movs.sort((a, b) => a.d.localeCompare(b.d) || (a.tipo === 'Salida' ? -1 : 1));
-  if (movs.length) w.append(h('h2', null, 'Próximos 7 días'), h('div', { class: 'card', style: { padding: '4px 14px' } },
-    movs.map(m => { const d = deptoById(m.r.deptoId); return h('div', { class: 'item', onclick: () => editReserva(m.r) },
-      h('div', null, h('div', null, h('span', { class: 'pill ' + (m.tipo === 'Entrada' ? 'ok' : 'warn') }, m.tipo), ' ', m.r.huesped), h('div', { class: 'small' }, d ? d.nombre : '?')),
-      h('div', { class: 'r small' }, m.d === t0 ? 'Hoy' : fmtDay(m.d))); })));
-  // pendientes de cobro
-  const pend = state.reservas.filter(r => pendienteRes(r) > 0.5 && r.hasta >= addDays(t0, -60)).sort((a, b) => a.desde.localeCompare(b.desde));
-  if (pend.length) w.append(h('h2', null, 'Pendiente de cobro'), h('div', { class: 'card alert', style: { padding: '4px 14px' } },
-    pend.slice(0, 10).map(r => { const d = deptoById(r.deptoId); return h('div', { class: 'item', onclick: () => editReserva(r) },
-      h('div', null, h('div', null, r.huesped), h('div', { class: 'small' }, `${d ? d.nombre : '?'} · ${fmtDate(r.desde)}`)),
-      h('div', { class: 'r' }, h('div', { style: { fontWeight: 600, color: 'var(--warn)' } }, money(pendienteRes(r), r.moneda)), h('div', { class: 'small' }, 'de ' + money(totalRes(r), r.moneda)))); })));
+  appendMovimientos(w);
+  if (s.hon.usd) w.append(honorariosCard(s));
   // por depto
   w.append(h('h2', null, 'Por departamento'));
   const tbl = h('table', { class: 'data' }, h('tr', null, h('th', null, 'Depto'), h('th', null, 'Ocup.'), h('th', null, 'Ingresos'), h('th', null, 'Costos'), h('th', null, 'Neto')));
@@ -702,6 +754,52 @@ function renderResumen() {
   if (canales.length) w.append(h('h2', null, 'Ingresos por canal'), h('div', { class: 'card' },
     canales.map(([k, v]) => h('div', { style: { marginBottom: '8px' } }, h('div', { class: 'row' }, h('span', null, k), h('b', null, pmoney(v))),
       h('div', { class: 'bar' }, h('i', { style: { width: pct(s.ingresos.usd ? v.usd / s.ingresos.usd : 0) } }))))));
+  return w;
+}
+function appendMovimientos(w) {
+  // próximos movimientos
+  const t0 = today(), t7 = addDays(t0, 7);
+  const movs = [];
+  for (const r of state.reservas) {
+    if (r.desde >= t0 && r.desde <= t7) movs.push({ d: r.desde, tipo: 'Entrada', r });
+    if (r.hasta >= t0 && r.hasta <= t7) movs.push({ d: r.hasta, tipo: 'Salida', r });
+  }
+  movs.sort((a, b) => a.d.localeCompare(b.d) || (a.tipo === 'Salida' ? -1 : 1));
+  if (movs.length) w.append(h('h2', null, 'Próximos 7 días'), h('div', { class: 'card', style: { padding: '4px 14px' } },
+    movs.map(m => { const d = deptoById(m.r.deptoId); return h('div', { class: 'item', onclick: () => editReserva(m.r) },
+      h('div', null, h('div', null, h('span', { class: 'pill ' + (m.tipo === 'Entrada' ? 'ok' : 'warn') }, m.tipo), ' ', m.r.huesped), h('div', { class: 'small' }, d ? d.nombre : '?')),
+      h('div', { class: 'r small' }, m.d === t0 ? 'Hoy' : fmtDay(m.d))); })));
+  // pendientes de cobro
+  const pend = state.reservas.filter(r => pendienteRes(r) > 0.5 && r.hasta >= addDays(t0, -60)).sort((a, b) => a.desde.localeCompare(b.desde));
+  if (pend.length) w.append(h('h2', null, 'Pendiente de cobro'), h('div', { class: 'card alert', style: { padding: '4px 14px' } },
+    pend.slice(0, 10).map(r => { const d = deptoById(r.deptoId); return h('div', { class: 'item', onclick: () => editReserva(r) },
+      h('div', null, h('div', null, r.huesped), h('div', { class: 'small' }, `${d ? d.nombre : '?'} · ${fmtDate(r.desde)}`)),
+      h('div', { class: 'r' }, h('div', { style: { fontWeight: 600, color: 'var(--warn)' } }, money(pendienteRes(r), r.moneda)), h('div', { class: 'small' }, 'de ' + money(totalRes(r), r.moneda)))); })));
+}
+function honorariosCard(s) {
+  const card = h('div', { class: 'card' });
+  for (const d of [...state.deptos].sort(byName)) {
+    const x = s.honD[d.id]; if (!x) continue;
+    const cur = d.honorMoneda || 'ARS', parts = [];
+    if (Number(d.honorPct)) parts.push(`${d.honorPct}% de ${pmoney(x.ing)}`);
+    if (Number(d.honorFijo)) parts.push(`fijo ${money(d.honorFijo, cur)}`);
+    if (Number(d.honorEntrada)) parts.push(`${x.nEnt} entrada${x.nEnt === 1 ? '' : 's'} × ${money(d.honorEntrada, cur)}`);
+    card.append(h('div', { class: 'item', style: { cursor: 'default' } },
+      h('div', null, h('div', null, h('span', { class: 'dot', style: { background: d.color } }), d.nombre), h('div', { class: 'small' }, parts.join(' + '))),
+      h('div', { class: 'r' }, h('div', { style: { fontWeight: 600 } }, pmoney(x.total)), h('div', { class: 'small' }, money(settings.primary === 'USD' ? x.total.ars : x.total.usd, settings.primary === 'USD' ? 'ARS' : 'USD')))));
+  }
+  card.append(h('div', { class: 'row', style: { borderTop: '1px solid var(--line)', paddingTop: '10px', marginTop: '4px' } }, h('b', null, 'Total a pagar ' + monthLabel(state.mes)), dual(s.hon)));
+  return h('div', null, h('h2', null, '💼 Honorarios del administrador'), card);
+}
+/* vista reducida para el rol Administrador: sin ingresos ni ganancias */
+function renderResumenAdmin(w) {
+  const s = monthStats(state.mes, null);
+  w.append(h('div', { class: 'grid3' },
+    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Ocupación'), h('div', { class: 'big' }, pct(s.ocup)), h('div', { class: 'bar' }, h('i', { style: { width: pct(s.ocup) } })), h('div', { class: 'meta' }, `${s.noches} de ${s.disp} noches`)),
+    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Reservas'), h('div', { class: 'big' }, s.nRes)),
+    h('div', { class: 'card wide' }, h('div', { class: 'lbl' }, 'Mis honorarios del mes'), dual(s.hon))));
+  appendMovimientos(w);
+  if (s.hon.usd) w.append(honorariosCard(s));
   return w;
 }
 function renderAnio(w) {
@@ -901,7 +999,7 @@ function renderDeptos() {
         h('div', null, h('h3', null, h('span', { class: 'dot', style: { background: d.color } }), d.nombre), d.direccion ? h('div', { class: 'small' }, d.direccion) : null,
           h('div', { class: 'meta' }, ahora ? `Ocupado por ${ahora.huesped} hasta ${fmtDate(ahora.hasta)}` : (prox ? `Libre · próxima entrada ${fmtDate(prox.desde)}` : 'Libre'))),
         h('div', { style: { textAlign: 'right' } }, h('span', { class: 'pill ' + (ahora ? 'ok' : 'warn') }, ahora ? 'Ocupado' : 'Libre'),
-          h('div', { class: 'small', style: { marginTop: '6px' } }, 'Este mes ' + pct(s.ocup)), h('div', { class: signCls(s.neto), style: { fontWeight: 600 } }, pmoney(s.neto))))));
+          h('div', { class: 'small', style: { marginTop: '6px' } }, 'Este mes ' + pct(s.ocup)), isAdminRole() ? null : h('div', { class: signCls(s.neto), style: { fontWeight: 600 } }, pmoney(s.neto))))));
   }
   w.append(h('button', { class: 'btn fab', onclick: () => editDepto(null) }, '+ Departamento'));
   return w;
@@ -919,11 +1017,12 @@ function renderDepto(id) {
     h('h3', { style: { fontSize: '18px' } }, h('span', { class: 'dot', style: { background: d.color } }), d.nombre),
     d.direccion ? h('div', { class: 'small' }, d.direccion) : null,
     h('div', { class: 'meta' }, `Tarifa base: ${d.tarifaBase ? money(d.tarifaBase, d.monedaBase) + '/noche' : '—'} · TC ${deptoRateLabel(d)} $ ${fNum.format(deptoRate(d))}`),
+    hasHonor(d) ? h('div', { class: 'meta' }, '💼 Honorarios: ' + [Number(d.honorPct) ? d.honorPct + '% ingresos' : '', Number(d.honorFijo) ? money(d.honorFijo, d.honorMoneda) + '/mes' : '', Number(d.honorEntrada) ? money(d.honorEntrada, d.honorMoneda) + '/entrada' : ''].filter(Boolean).join(' + ')) : null,
     d.notas ? h('div', { class: 'meta', style: { whiteSpace: 'pre-wrap' } }, d.notas) : null,
     metaOf(d) ? h('div', { class: 'meta' }, metaOf(d)) : null));
-  w.append(h('div', { class: 'grid3' },
+  if (!isAdminRole()) w.append(h('div', { class: 'grid3' },
     h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Ingresos'), dual(s.ingresos)),
-    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Costos'), dual(s.costos)),
+    h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Costos'), dual(s.costos), s.hon.usd ? h('div', { class: 'meta' }, 'Incluye honorarios ' + pmoney(s.hon)) : null),
     h('div', { class: 'card wide' }, h('div', { class: 'lbl' }, 'Neto'), dual(s.neto, signCls(s.neto)), h('div', { class: 'meta' }, `Ocupación ${pct(s.ocup)} · ${s.noches} noches`))));
   w.append(monthGrid(d));
   const d0 = monthStart(state.mes), d1 = monthEndExcl(state.mes);
@@ -977,37 +1076,153 @@ function renderAjustes() {
       } }, 'Desconectar') : null),
     cloud && state.user ? h('div', { class: 'actions' }, h('button', { class: 'btn sec', onclick: () => store.auth.signOut() }, 'Cerrar sesión')) : null,
     cloud && hasLocalData() ? h('div', { class: 'actions' }, h('button', { class: 'btn sec', onclick: migrateLocal }, 'Subir datos locales de este dispositivo a la nube')) : null));
+  if (store.kind === 'cloud' && state.user) w.append(usuariosCard());
   w.append(h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Respaldo'),
     h('div', { class: 'actions' }, h('button', { class: 'btn sec', onclick: exportJSON }, '⬇ Exportar JSON'), h('button', { class: 'btn sec', onclick: exportCSV }, '⬇ Reservas CSV'))));
   w.append(h('div', { class: 'card' },
     h('div', { class: 'lbl' }, 'Instalar en el celular'),
     h('p', { class: 'small' }, 'iPhone: abrí la página en Safari → Compartir → “Agregar a inicio”. Android: Chrome → menú ⋮ → “Instalar app”.'),
-    h('div', { class: 'lbl', style: { marginTop: '10px' } }, 'Reglas de Firestore recomendadas'),
-    h('p', { class: 'small' }, 'Reemplazá los emails por los de quienes administran. La regla de “version” hace que el servidor rechace guardados hechos sobre datos viejos.'),
-    h('pre', null, FIRESTORE_RULES),
-    h('button', { class: 'btn sec sm', onclick: () => navigator.clipboard.writeText(FIRESTORE_RULES).then(() => toast('Reglas copiadas', 'ok')) }, 'Copiar reglas')));
+    myRole() === 'dueno' && store.kind === 'cloud' ? rulesBlock(myEmail()) : null));
   w.append(h('p', { class: 'small', style: { textAlign: 'center' } }, `Deptos v${APP_VERSION} · cotizaciones: dolarapi.com`));
   return w;
 }
-const FIRESTORE_RULES = `rules_version = '2';
+/* Reglas definitivas: el dueño se escribe una sola vez; el resto de los usuarios se agregan desde la app */
+function rulesFor(owner) {
+  return `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function autorizado() {
-      return request.auth != null
-        && request.auth.token.email in ['tu@email.com', 'socio@email.com'];
+    function email() { return request.auth.token.email.lower(); }
+    function verificado() { return request.auth != null && request.auth.token.email_verified == true; }
+    function esDueno() { return verificado() && email() == '${(owner || 'tu@email.com').toLowerCase()}'; }
+    function perfil() { return /databases/$(database)/documents/usuarios/$(email()); }
+    function miembro() { return esDueno() || (verificado() && exists(perfil())); }
+    function rol() { return esDueno() ? 'dueno' : get(perfil()).data.rol; }
+    function datos(col) { return col in ['departamentos', 'reservas', 'costos']; }
+    function tocaHonorarios() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['honorPct', 'honorFijo', 'honorEntrada', 'honorMoneda', 'honorDesde']);
     }
-    function coleccion(col) {
-      return col in ['departamentos', 'reservas', 'costos'];
+
+    match /usuarios/{id} {
+      allow read: if miembro();
+      allow write: if esDueno() || (miembro() && rol() == 'socio');
     }
     match /{col}/{id} {
-      allow read, delete: if autorizado() && coleccion(col);
-      allow create: if autorizado() && coleccion(col)
-        && request.resource.data.version == 1;
-      allow update: if autorizado() && coleccion(col)
-        && request.resource.data.version == resource.data.version + 1;
+      allow read: if miembro() && datos(col);
+      allow create: if miembro() && datos(col)
+        && request.resource.data.version == 1
+        && !(col == 'departamentos' && rol() == 'administrador');
+      allow update: if miembro() && datos(col)
+        && request.resource.data.version == resource.data.version + 1
+        && !(col == 'departamentos' && rol() == 'administrador' && tocaHonorarios());
+      allow delete: if miembro() && datos(col)
+        && !(col == 'departamentos' && rol() == 'administrador');
     }
   }
 }`;
+}
+function rulesBlock(owner) {
+  const txt = rulesFor(owner);
+  return h('div', null,
+    h('div', { class: 'lbl', style: { marginTop: '10px' } }, 'Reglas de Firestore (se pegan una sola vez)'),
+    h('p', { class: 'small' }, `Dueño: ${owner}. Los demás usuarios se agregan desde la app, sin volver a tocar las reglas. Pegalas en Firebase → Firestore → Reglas → Publicar.`),
+    h('pre', null, txt),
+    h('button', { class: 'btn sec sm', onclick: () => copyText(txt, 'Reglas copiadas') }, 'Copiar reglas'));
+}
+function copyText(t, msg) {
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast(msg || 'Copiado', 'ok'))
+    .catch(() => dialog('Copiá el texto', [h('textarea', { value: t, style: { minHeight: '160px', fontSize: '12px' } })], [{ label: 'Cerrar', value: 1 }]));
+}
+function shareAccess(email) {
+  const link = accessLink();
+  const txt = `Te di acceso a la app de los departamentos.\n1) Abrí este link: ${link}\n2) Tocá "Crear cuenta" con ${email || 'tu email'}\n3) Confirmá el email que te llega y listo.\nPara instalarla: en iPhone, Safari → Compartir → Agregar a inicio; en Android, Chrome → ⋮ → Instalar app.`;
+  return dialog('Compartir acceso', [h('p', { class: 'small' }, 'El link ya trae la conexión a la nube: la otra persona no tiene que configurar nada.')],
+    [{ label: 'Copiar link', value: 'copy', cls: 'sec' }, { label: 'Enviar por WhatsApp', value: 'wa' }]).then(v => {
+    if (v === 'copy') copyText(txt, 'Mensaje copiado');
+    if (v === 'wa') window.open('https://wa.me/?text=' + encodeURIComponent(txt), '_blank');
+  });
+}
+function usuariosCard() {
+  const card = h('div', { class: 'card' }, h('div', { class: 'lbl' }, 'Usuarios'));
+  card.append(h('p', { class: 'small' }, `Entraste como ${myEmail()} · rol ${ROLES[myRole()]}`));
+  if (!canManageUsers()) return card;
+  const yoListado = state.usuarios.some(u => u.id === myEmail());
+  if (!yoListado) {
+    card.append(h('div', { class: 'alert', style: { padding: '8px 10px', margin: '8px 0', background: 'var(--bg)', borderRadius: '10px' } },
+      h('p', { class: 'small', style: { marginTop: 0 } }, 'Para administrar usuarios desde la app, primero pegá las reglas nuevas (más abajo) y después registrate como dueño. Es la última vez que tocás Firebase.'),
+      h('button', { class: 'btn sm', onclick: async () => {
+        try { await store.setUsuario(myEmail(), { rol: 'dueno', nombre: '' }); toast('Listo: ya podés agregar usuarios', 'ok'); }
+        catch (e) { toast(e.code === 'permission-denied' ? 'Primero publicá las reglas nuevas en Firebase (con tu email como dueño)' : e.message, 'err'); }
+      } }, 'Ya publiqué las reglas: registrarme como dueño')));
+    return card;
+  }
+  for (const u of [...state.usuarios].sort((a, b) => a.id.localeCompare(b.id))) {
+    const yo = u.id === myEmail();
+    card.append(h('div', { class: 'item', onclick: yo ? null : () => editUsuario(u), style: yo ? { cursor: 'default' } : null },
+      h('div', null, h('div', null, u.nombre || u.id), h('div', { class: 'small' }, u.id + (yo ? ' (vos)' : ''))),
+      h('div', { class: 'r' }, h('span', { class: 'pill' + (u.rol === 'dueno' ? ' ok' : '') }, ROLES[u.rol] || u.rol))));
+  }
+  card.append(h('div', { class: 'actions' },
+    h('button', { class: 'btn', onclick: () => editUsuario(null) }, '+ Agregar usuario'),
+    h('button', { class: 'btn sec', onclick: () => shareAccess() }, '🔗 Link de acceso')));
+  card.append(h('p', { class: 'small' }, 'Socio: ve y edita todo. Administrador: calendario, reservas y costos, ve sus honorarios pero no las ganancias; no puede borrar departamentos ni cambiar sus honorarios.'));
+  return card;
+}
+function editUsuario(u) {
+  const fields = [
+    { name: 'email', label: 'Email', type: 'email', required: true, focus: true },
+    { name: 'nombre', label: 'Nombre' },
+    { name: 'rol', label: 'Rol', type: 'select', options: [['administrador', 'Administrador (sin ver ganancias)'], ['socio', 'Socio (ve y edita todo)'], ['dueno', 'Dueño']] }
+  ];
+  openForm({
+    title: u ? 'Editar usuario' : 'Agregar usuario', fields, isNew: !u,
+    initial: u ? { email: u.id, nombre: u.nombre, rol: u.rol } : { rol: 'administrador' },
+    onSave: async v => {
+      const email = v.email.trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Email inválido', 'err'); return false; }
+      try {
+        if (u && u.id !== email) await store.delUsuario(u.id);
+        await store.setUsuario(email, { nombre: v.nombre, rol: v.rol });
+      } catch (e) { toast(e.code === 'permission-denied' ? 'No tenés permiso para gestionar usuarios' : e.message, 'err'); return false; }
+      toast('Usuario guardado', 'ok');
+      if (!u) setTimeout(() => shareAccess(email), 300);
+      return true;
+    },
+    onDelete: u ? async () => {
+      if (!(await confirmDel(`el acceso de ${u.id}`))) return false;
+      try { await store.delUsuario(u.id); toast('Acceso quitado'); return true; } catch (e) { toast(e.message, 'err'); return false; }
+    } : null
+  });
+}
+function renderVerify() {
+  const u = state.user;
+  return h('div', { class: 'card', style: { maxWidth: '420px', margin: '30px auto' } },
+    h('h3', null, '📧 Confirmá tu email'),
+    h('p', { class: 'small' }, `Te mandamos un email a ${u.email}. Abrí el link que llega (mirá también en spam) y después tocá “Ya confirmé”.`),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', onclick: async () => {
+        await u.reload(); await u.getIdToken(true);
+        if (store.auth.currentUser.emailVerified) { state.access = null; store.start(); render(); toast('Email confirmado', 'ok'); }
+        else toast('Todavía figura sin confirmar', 'err');
+      } }, 'Ya confirmé'),
+      h('button', { class: 'btn sec', onclick: () => u.sendEmailVerification().then(() => toast('Email reenviado', 'ok')).catch(e => toast(e.message, 'err')) }, 'Reenviar')),
+    h('div', { class: 'actions' }, h('button', { class: 'btn sec', onclick: () => store.auth.signOut() }, 'Salir')));
+}
+function renderNoAccess() {
+  const email = myEmail();
+  return h('div', null,
+    h('div', { class: 'card', style: { maxWidth: '520px', margin: '20px auto' } },
+      h('h3', null, '🔒 Todavía no tenés acceso'),
+      h('p', null, `Entraste como `, h('b', null, email), '.'),
+      h('p', { class: 'small' }, 'Pedile al dueño que te agregue en Ajustes → Usuarios con este email. Cuando lo haga, tocá “Reintentar”.'),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', onclick: () => { state.access = null; store.start(); render(); } }, 'Reintentar'),
+        h('button', { class: 'btn sec', onclick: () => store.auth.signOut() }, 'Salir'))),
+    h('div', { class: 'card', style: { maxWidth: '520px', margin: '0 auto' } },
+      h('div', { class: 'lbl' }, '¿Sos el dueño y es la primera vez?'),
+      h('p', { class: 'small' }, '1) Copiá estas reglas y publicalas en Firebase → Firestore → Reglas. 2) Tocá “Reintentar”. 3) En Ajustes → Usuarios agregá a los demás.'),
+      rulesBlock(email)));
+}
 function parseConfig(txt) {
   if (!txt) return null;
   const m = txt.match(/\{[\s\S]*\}/); if (!m) return null;
@@ -1057,7 +1272,7 @@ function renderLogin() {
     err.textContent = ''; btn.disabled = true;
     try {
       if (mode === 'in') await store.auth.signInWithEmailAndPassword(email.value.trim(), pass.value);
-      else await store.auth.createUserWithEmailAndPassword(email.value.trim(), pass.value);
+      else { const c = await store.auth.createUserWithEmailAndPassword(email.value.trim(), pass.value); if (!sessionStorage.getItem('verif_' + c.user.uid)) { sessionStorage.setItem('verif_' + c.user.uid, '1'); await c.user.sendEmailVerification(); } state.access = 'unverified'; render(); }
     } catch (e) {
       const map = { 'auth/invalid-credential': 'Email o contraseña incorrectos', 'auth/wrong-password': 'Contraseña incorrecta', 'auth/user-not-found': 'No existe esa cuenta', 'auth/email-already-in-use': 'Ese email ya tiene cuenta', 'auth/weak-password': 'La contraseña debe tener al menos 6 caracteres', 'auth/invalid-email': 'Email inválido', 'auth/operation-not-allowed': 'Activá “Email/Contraseña” en Firebase → Authentication' };
       err.textContent = map[e.code] || e.message;
@@ -1070,6 +1285,12 @@ function renderLogin() {
     h('div', { class: 'field' }, h('label', null, 'Email'), email),
     h('div', { class: 'field' }, h('label', null, 'Contraseña'), pass),
     btn, sw, err,
+    h('button', { class: 'btn sec sm', onclick: async () => {
+      const e = email.value.trim();
+      if (!e) { err.textContent = 'Escribí tu email arriba y tocá de nuevo'; return; }
+      try { await store.auth.sendPasswordResetEmail(e); toast('Te enviamos un email para cambiar la contraseña', 'ok'); } catch (x) { err.textContent = x.message; }
+    } }, 'Olvidé mi contraseña'),
+    h('p', { class: 'small' }, 'Si te invitaron, tocá “Crear cuenta nueva” con el email que te dieron de alta.'),
     h('p', { class: 'small' }, 'Proyecto: ' + settings.firebaseConfig.projectId, ' · ', h('a', { href: '#/', style: { color: 'var(--acc)' }, onclick: () => { settings.firebaseConfig = null; saveSettings(); location.reload(); } }, 'usar modo local')));
 }
 
@@ -1091,6 +1312,8 @@ function render() {
   const r = route();
   if (store.kind === 'cloud' && !state.authReady) { main.append(h('div', { class: 'empty' }, 'Conectando…')); return; }
   if (store.kind === 'cloud' && !state.user) { main.append(renderLogin()); return; }
+  if (store.kind === 'cloud' && state.access === 'unverified') { main.append(renderVerify()); return; }
+  if (store.kind === 'cloud' && state.access === 'denied') { main.append(renderNoAccess()); return; }
   if (r.view !== 'calendario' && r.view !== 'depto') state.sel = null;
   const views = { depto: () => renderDepto(r.id), calendario: renderCalendario, costos: renderCostos, deptos: renderDeptos, ajustes: renderAjustes, resumen: renderResumen };
   main.append(views[r.view]());
@@ -1123,7 +1346,7 @@ function setupPWA() {
 /* ================= arranque ================= */
 async function boot() {
   setupPWA();
-  window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
+  window.addEventListener('hashchange', () => { if (/^#cfg=/.test(location.hash)) { location.reload(); return; } window.scrollTo(0, 0); render(); });
   window.addEventListener('online', () => { state.online = true; render(); loadRates(true); });
   window.addEventListener('offline', () => { state.online = false; render(); });
   window.addEventListener('keydown', e => { if (e.key === 'Escape' && state.sel) { state.sel = null; render(); } });
