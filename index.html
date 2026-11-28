@@ -117,7 +117,7 @@ table.data th:first-child,table.data td:first-child{text-align:left}
 <div id="toast"></div>
 <script>
 'use strict';
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 /* Opcional: pegá acá tu firebaseConfig para que la app venga conectada sin configurar nada.
    Ej: const EMBEDDED_CONFIG = { apiKey: "...", authDomain: "...", projectId: "...", appId: "..." }; */
 const EMBEDDED_CONFIG = null;
@@ -224,7 +224,7 @@ const RATE_LABELS = { oficial: 'Oficial', blue: 'Blue', bolsa: 'MEP', contadocon
 async function loadRates(force) {
   const cached = safeJSON(localStorage.getItem(LS_RATES));
   if (cached) { state.rates = cached.data; state.ratesAt = cached.t; }
-  if (cached && !force && Date.now() - cached.t < 10 * 60e3) return;
+  if (cached && !force && Date.now() - cached.t < 10 * 60e3) { render(); return; }
   try {
     const r = await fetch('https://dolarapi.com/v1/dolares', { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -308,15 +308,18 @@ function monthStats(mes, deptoId) {
 }
 /* Honorarios del administrador, configurados en cada departamento:
    % sobre los ingresos de reservas del mes + monto fijo mensual + monto por cada entrada (check-in) del mes */
-const hasHonor = d => !!(Number(d.honorPct) || Number(d.honorFijo) || Number(d.honorEntrada));
+const hasHonor = d => !!(Number(d.honorPct) || Number(d.honorMinimo) || Number(d.honorFijo) || Number(d.honorEntrada));
 function honorariosDepto(d, mes, ing, nEnt) {
   if (!hasHonor(d)) return null;
   if (d.honorDesde && d.honorDesde.slice(0, 7) > mes) return null;
   const rate = deptoRate(d), cur = d.honorMoneda || 'ARS';
-  const pctV = mul2(ing, (Number(d.honorPct) || 0) / 100);
+  const pctBase = mul2(ing, (Number(d.honorPct) || 0) / 100);
+  const minV = conv(Number(d.honorMinimo) || 0, cur, rate);
+  const k = cur === 'USD' ? 'usd' : 'ars', aplicaMin = minV[k] > pctBase[k] + 1e-9; // el % no llega al mínimo: se cobra el mínimo
+  const pctV = aplicaMin ? minV : pctBase;
   const fijoV = conv(Number(d.honorFijo) || 0, cur, rate);
   const entV = conv((Number(d.honorEntrada) || 0) * nEnt, cur, rate);
-  return { total: add2(add2(pctV, fijoV), entV), pctV, fijoV, entV, nEnt, ing };
+  return { total: add2(add2(pctV, fijoV), entV), pctV, pctBase, aplicaMin, fijoV, entV, nEnt, ing };
 }
 function resOnDay(deptoId, day) { return state.reservas.filter(r => r.deptoId === deptoId && r.desde <= day && r.hasta > day); }
 function overlaps(deptoId, desde, hasta, exceptId) { return state.reservas.filter(r => r.deptoId === deptoId && r.id !== exceptId && r.desde < hasta && r.hasta > desde); }
@@ -555,12 +558,15 @@ function deptoFields() {
     { name: 'tcManual', label: 'Tipo de cambio manual ($ por USD)', type: 'number', show: v => v.tcFuente === 'manual' },
     { name: 'notas', label: 'Notas (wifi, llaves, encargado…)', type: 'textarea' },
     { name: 'honorPct', label: '💼 Honorarios admin: % de ingresos', type: 'number', half: true, adminLock: true, hint: 'Sobre lo que pagan los huéspedes en el mes' },
-    { name: 'honorMoneda', label: 'Moneda montos fijos', type: 'select', options: [['ARS', 'Pesos'], ['USD', 'USD']], half: true, adminLock: true },
-    { name: 'honorFijo', label: 'Fijo por mes', type: 'number', half: true, adminLock: true },
+    { name: 'honorMinimo', label: 'Mínimo por mes', type: 'number', half: true, adminLock: true, hint: 'Si el % da menos, cobra el mínimo' },
+    { name: 'honorMoneda', label: 'Moneda de los montos', type: 'select', options: [['ARS', 'Pesos'], ['USD', 'USD']], adminLock: true },
+    { name: 'honorFijo', label: 'Fijo extra por mes', type: 'number', half: true, adminLock: true, hint: 'Se suma siempre' },
     { name: 'honorEntrada', label: 'Por cada entrada (check-in)', type: 'number', half: true, adminLock: true, hint: 'Limpieza, entrega de llaves…' },
-    { name: 'honorDesde', label: 'Honorarios desde', type: 'date', adminLock: true, show: v => !!(Number(v.honorPct) || Number(v.honorFijo) || Number(v.honorEntrada)), hint: v => {
+    { name: 'honorDesde', label: 'Honorarios desde', type: 'date', adminLock: true, show: v => !!(Number(v.honorPct) || Number(v.honorMinimo) || Number(v.honorFijo) || Number(v.honorEntrada)), hint: v => {
       const parts = [];
-      if (Number(v.honorPct)) parts.push(v.honorPct + '% de los ingresos');
+      if (Number(v.honorPct) && Number(v.honorMinimo)) parts.push(`${v.honorPct}% de los ingresos (mínimo ${money(v.honorMinimo, v.honorMoneda)})`);
+      else if (Number(v.honorPct)) parts.push(v.honorPct + '% de los ingresos');
+      else if (Number(v.honorMinimo)) parts.push(money(v.honorMinimo, v.honorMoneda) + ' mínimo');
       if (Number(v.honorFijo)) parts.push(money(v.honorFijo, v.honorMoneda) + ' fijo por mes');
       if (Number(v.honorEntrada)) parts.push(money(v.honorEntrada, v.honorMoneda) + ' por entrada');
       return parts.length ? 'Total mensual = ' + parts.join(' + ') : '';
@@ -781,7 +787,8 @@ function honorariosCard(s) {
   for (const d of [...state.deptos].sort(byName)) {
     const x = s.honD[d.id]; if (!x) continue;
     const cur = d.honorMoneda || 'ARS', parts = [];
-    if (Number(d.honorPct)) parts.push(`${d.honorPct}% de ${pmoney(x.ing)}`);
+    if (x.aplicaMin) parts.push(`mínimo ${money(d.honorMinimo, cur)}` + (Number(d.honorPct) ? ` (el ${d.honorPct}% daba ${pmoney(x.pctBase)})` : ''));
+    else if (Number(d.honorPct)) parts.push(`${d.honorPct}% de ${pmoney(x.ing)}`);
     if (Number(d.honorFijo)) parts.push(`fijo ${money(d.honorFijo, cur)}`);
     if (Number(d.honorEntrada)) parts.push(`${x.nEnt} entrada${x.nEnt === 1 ? '' : 's'} × ${money(d.honorEntrada, cur)}`);
     card.append(h('div', { class: 'item', style: { cursor: 'default' } },
@@ -1017,7 +1024,7 @@ function renderDepto(id) {
     h('h3', { style: { fontSize: '18px' } }, h('span', { class: 'dot', style: { background: d.color } }), d.nombre),
     d.direccion ? h('div', { class: 'small' }, d.direccion) : null,
     h('div', { class: 'meta' }, `Tarifa base: ${d.tarifaBase ? money(d.tarifaBase, d.monedaBase) + '/noche' : '—'} · TC ${deptoRateLabel(d)} $ ${fNum.format(deptoRate(d))}`),
-    hasHonor(d) ? h('div', { class: 'meta' }, '💼 Honorarios: ' + [Number(d.honorPct) ? d.honorPct + '% ingresos' : '', Number(d.honorFijo) ? money(d.honorFijo, d.honorMoneda) + '/mes' : '', Number(d.honorEntrada) ? money(d.honorEntrada, d.honorMoneda) + '/entrada' : ''].filter(Boolean).join(' + ')) : null,
+    hasHonor(d) ? h('div', { class: 'meta' }, '💼 Honorarios: ' + [Number(d.honorPct) ? d.honorPct + '% ingresos' + (Number(d.honorMinimo) ? ` (mín. ${money(d.honorMinimo, d.honorMoneda)})` : '') : (Number(d.honorMinimo) ? 'mínimo ' + money(d.honorMinimo, d.honorMoneda) : ''), Number(d.honorFijo) ? money(d.honorFijo, d.honorMoneda) + '/mes' : '', Number(d.honorEntrada) ? money(d.honorEntrada, d.honorMoneda) + '/entrada' : ''].filter(Boolean).join(' + ')) : null,
     d.notas ? h('div', { class: 'meta', style: { whiteSpace: 'pre-wrap' } }, d.notas) : null,
     metaOf(d) ? h('div', { class: 'meta' }, metaOf(d)) : null));
   if (!isAdminRole()) w.append(h('div', { class: 'grid3' },
@@ -1100,7 +1107,7 @@ service cloud.firestore {
     function datos(col) { return col in ['departamentos', 'reservas', 'costos']; }
     function tocaHonorarios() {
       return request.resource.data.diff(resource.data).affectedKeys()
-        .hasAny(['honorPct', 'honorFijo', 'honorEntrada', 'honorMoneda', 'honorDesde']);
+        .hasAny(['honorPct', 'honorMinimo', 'honorFijo', 'honorEntrada', 'honorMoneda', 'honorDesde']);
     }
 
     match /usuarios/{id} {
@@ -1346,6 +1353,7 @@ function setupPWA() {
 /* ================= arranque ================= */
 async function boot() {
   setupPWA();
+  { const c = safeJSON(localStorage.getItem(LS_RATES)); if (c) { state.rates = c.data; state.ratesAt = c.t; } }
   window.addEventListener('hashchange', () => { if (/^#cfg=/.test(location.hash)) { location.reload(); return; } window.scrollTo(0, 0); render(); });
   window.addEventListener('online', () => { state.online = true; render(); loadRates(true); });
   window.addEventListener('offline', () => { state.online = false; render(); });
